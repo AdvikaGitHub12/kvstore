@@ -84,3 +84,43 @@ func BenchmarkGet(b *testing.B) {
 		_, _ = s.Get("k")
 	}
 }
+
+// TestDataSurvivesRestart writes data, closes the store ("crash"),
+// reopens it from the same log file and checks the data is back.
+func TestDataSurvivesRestart(t *testing.T) {
+	path := t.TempDir() + "/wal.log"
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Put("city", "pune")
+	s.Put("role", "sde")
+	s.Delete("role")
+	s.Close()
+
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+
+	if got, err := s2.Get("city"); err != nil || got != "pune" {
+		t.Fatalf("after restart got %q, %v; want pune", got, err)
+	}
+	if _, err := s2.Get("role"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted key came back after restart")
+	}
+}
+
+func BenchmarkPutWithWAL(b *testing.B) {
+	s, err := Open(b.TempDir() + "/wal.log")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		s.Put(strconv.Itoa(i), "value")
+	}
+}

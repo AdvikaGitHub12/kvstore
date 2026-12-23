@@ -2,7 +2,7 @@
 //
 // Usage:
 //
-//	go run ./cmd/server -addr :8080
+//	go run ./cmd/server -addr :8080 -data data/wal.log
 package main
 
 import (
@@ -22,9 +22,15 @@ import (
 
 func main() {
 	addr := flag.String("addr", ":8080", "address to listen on")
+	dataPath := flag.String("data", "data/wal.log", "path to the write-ahead log file")
 	flag.Parse()
 
-	s := store.New()
+	s, err := store.Open(*dataPath)
+	if err != nil {
+		log.Fatalf("open store: %v", err)
+	}
+	defer s.Close()
+	log.Printf("loaded %d keys from %s", s.Len(), *dataPath)
 
 	srv := &http.Server{
 		Addr:         *addr,

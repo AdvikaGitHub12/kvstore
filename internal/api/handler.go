@@ -71,12 +71,18 @@ func (h *Handler) put(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.store.Put(key, req.Value)
+	if err := h.store.Put(key, req.Value); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not save to disk")
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *Handler) delete(w http.ResponseWriter, r *http.Request) {
-	h.store.Delete(r.PathValue("key"))
+	if err := h.store.Delete(r.PathValue("key")); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not save to disk")
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
