@@ -1,43 +1,91 @@
-// Command server starts the key-value store HTTP server.
+// Command server starts the key-value store.
 //
-// Usage:
+// Single node (Milestones 1-3):
 //
-//	go run ./cmd/server -addr :8080 -data data/wal.log -snapshot-every 1000
+//	go run ./cmd/server -addr :8080
+//
+// Three-node Raft cluster (Milestone 4), one command per terminal:
+//
+//	go run ./cmd/server -id node1 -addr :8081 -raft localhost:9081 -bootstrap
+//	go run ./cmd/server -id node2 -addr :8082 -raft localhost:9082 -join http://localhost:8081
+//	go run ./cmd/server -id node3 -addr :8083 -raft localhost:9083 -join http://localhost:8081
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/AdvikaGitHub12/kvstore/internal/api"
+	"github.com/AdvikaGitHub12/kvstore/internal/cluster"
 	"github.com/AdvikaGitHub12/kvstore/internal/store"
 )
 
 func main() {
-	addr := flag.String("addr", ":8080", "address to listen on")
-	dataPath := flag.String("data", "data/wal.log", "path to the write-ahead log file")
-	snapEvery := flag.Int("snapshot-every", store.DefaultSnapshotEvery, "take a snapshot after this many log records (0 = only on shutdown)")
+	addr := flag.String("addr", ":8080", "HTTP address to listen on")
+
+	// Single-node mode.
+	dataPath := flag.String("data", "data/wal.log", "single-node mode: path to the write-ahead log")
+	snapEvery := flag.Int("snapshot-every", store.DefaultSnapshotEvery, "single-node mode: snapshot after this many log records (0 = only on shutdown)")
+
+	// Cluster mode (used when -id is set).
+	id := flag.String("id", "", "cluster mode: unique node name, for example node1")
+	raftAddr := flag.String("raft", "", "cluster mode: Raft address other nodes can reach, for example localhost:9081")
+	httpAdv := flag.String("advertise", "", "cluster mode: HTTP URL other nodes can reach (default http://localhost<addr>)")
+	dir := flag.String("dir", "", "cluster mode: data directory (default data/<id>)")
+	bootstrap := flag.Bool("bootstrap", false, "cluster mode: start a brand-new cluster with this node as its first member")
+	join := flag.String("join", "", "cluster mode: HTTP URL of any existing member to join, for example http://localhost:8081")
 	flag.Parse()
 
-	s, err := store.Open(*dataPath)
-	if err != nil {
-		log.Fatalf("open store: %v", err)
+	var backend api.Backend
+	var shutdown func()
+
+	if *id == "" {
+		s, err := store.Open(*dataPath)
+		if err != nil {
+			log.Fatalf("open store: %v", err)
+		}
+		s.SetSnapshotEvery(*snapEvery)
+		log.Printf("single-node mode: loaded %d keys from %s", s.Len(), filepath.Dir(*dataPath))
+		backend, shutdown = s, func() { s.Close() }
+	} else {
+		if *raftAddr == "" {
+			log.Fatal("cluster mode needs -raft, for example -raft localhost:9081")
+		}
+		if *httpAdv == "" {
+			*httpAdv = "http://localhost" + *addr
+		}
+		if *dir == "" {
+			*dir = filepath.Join("data", *id)
+		}
+		node, err := cluster.Start(cluster.Config{
+			ID: *id, RaftAddr: *raftAddr, HTTPAddr: *httpAdv, Dir: *dir, Bootstrap: *bootstrap,
+		})
+		if err != nil {
+			log.Fatalf("start node: %v", err)
+		}
+		log.Printf("cluster mode: node %s, raft %s, data in %s", *id, *raftAddr, *dir)
+		if *join != "" {
+			go joinCluster(*join, *id, *raftAddr, *httpAdv)
+		}
+		backend, shutdown = node, func() { node.Shutdown() }
 	}
-	defer s.Close()
-	s.SetSnapshotEvery(*snapEvery)
-	log.Printf("loaded %d keys from %s", s.Len(), filepath.Dir(*dataPath))
+	defer shutdown()
 
 	srv := &http.Server{
 		Addr:         *addr,
-		Handler:      api.New(s),
+		Handler:      api.New(backend),
 		ReadTimeout:  5 * time.Second,
 		WriteTimeout: 10 * time.Second,
 	}
@@ -62,4 +110,26 @@ func main() {
 		log.Printf("shutdown error: %v", err)
 	}
 	log.Println("bye")
+}
+
+// joinCluster asks an existing member to add this node, retrying until it works
+// (the other node may still be starting up).
+func joinCluster(memberURL, id, raftAddr, httpAddr string) {
+	body, _ := json.Marshal(map[string]string{"id": id, "raft": raftAddr, "http": httpAddr})
+	url := strings.TrimSuffix(memberURL, "/") + "/join"
+
+	for attempt := 1; attempt <= 30; attempt++ {
+		resp, err := http.Post(url, "application/json", bytes.NewReader(body))
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusNoContent {
+				log.Printf("joined the cluster via %s", memberURL)
+				return
+			}
+			err = fmt.Errorf("status %s", resp.Status)
+		}
+		log.Printf("join attempt %d failed (%v), retrying...", attempt, err)
+		time.Sleep(time.Second)
+	}
+	log.Printf("could not join the cluster via %s, giving up", memberURL)
 }

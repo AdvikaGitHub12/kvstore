@@ -125,6 +125,25 @@ func (s *Store) Len() int {
 	return len(s.data)
 }
 
+// Dump returns a copy of all data (used for Raft snapshots).
+func (s *Store) Dump() map[string]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := make(map[string]string, len(s.data))
+	for k, v := range s.data {
+		out[k] = v
+	}
+	return out
+}
+
+// Replace swaps in a whole new data set (used when Raft restores a snapshot).
+func (s *Store) Replace(data map[string]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data = data
+}
+
 // Snapshot saves all data to the snapshot file and empties the log.
 func (s *Store) Snapshot() error {
 	s.mu.Lock()

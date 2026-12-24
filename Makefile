@@ -1,4 +1,4 @@
-.PHONY: run test race bench build
+.PHONY: run test race bench build node1 node2 node3 clean
 
 run:
 	go run ./cmd/server -addr :8080
@@ -14,3 +14,18 @@ bench:
 
 build:
 	go build -o bin/kvstore ./cmd/server
+
+# 3-node Raft cluster: run each one in its own terminal.
+node1:
+	go run ./cmd/server -id node1 -addr :8081 -raft localhost:9081 -bootstrap
+
+node2:
+	go run ./cmd/server -id node2 -addr :8082 -raft localhost:9082 -join http://localhost:8081
+
+node3:
+	go run ./cmd/server -id node3 -addr :8083 -raft localhost:9083 -join http://localhost:8081
+
+clean:
+	rm -rf data bin
+
+	

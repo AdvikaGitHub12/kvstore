@@ -66,3 +66,17 @@ func TestHealth(t *testing.T) {
 		t.Fatalf("health status = %d, want 200", rec.Code)
 	}
 }
+
+func TestReservedKeyReturns400(t *testing.T) {
+	h := New(store.New())
+	if rec := do(t, h, "PUT", "/key/_nodes", `{"value":"x"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+}
+
+func TestNoClusterEndpointsInSingleNodeMode(t *testing.T) {
+	h := New(store.New())
+	if rec := do(t, h, "GET", "/status", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", rec.Code)
+	}
+}
