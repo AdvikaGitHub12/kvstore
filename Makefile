@@ -17,15 +17,13 @@ build:
 
 # 3-node Raft cluster: run each one in its own terminal.
 node1:
-	go run ./cmd/server -id node1 -addr :8081 -raft localhost:9081 -bootstrap
+	go run ./cmd/server -id node1 -addr :8081 -raft localhost:9081 -bootstrap -scrub-every 10s
 
 node2:
-	go run ./cmd/server -id node2 -addr :8082 -raft localhost:9082 -join http://localhost:8081
+	go run ./cmd/server -id node2 -addr :8082 -raft localhost:9082 -join http://localhost:8081 -scrub-every 10s
 
 node3:
-	go run ./cmd/server -id node3 -addr :8083 -raft localhost:9083 -join http://localhost:8081
+	go run ./cmd/server -id node3 -addr :8083 -raft localhost:9083 -join http://localhost:8081 -scrub-every 10s
 
 clean:
 	rm -rf data bin
-
-	

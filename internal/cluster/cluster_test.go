@@ -68,7 +68,7 @@ func TestReplicationAndFailover(t *testing.T) {
 	n2 := startNode(t, "node2", false)
 	n3 := startNode(t, "node3", false)
 	for _, n := range []*Node{n2, n3} {
-		if err := n1.Join(n.cfg.ID, n.cfg.RaftAddr, n.cfg.HTTPAddr); err != nil {
+		if err := n1.Join(n.cfg.ID, n.cfg.RaftAddr, n.cfg.HTTPAddr, false); err != nil {
 			t.Fatal(err)
 		}
 	}

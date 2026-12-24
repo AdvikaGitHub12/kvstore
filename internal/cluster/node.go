@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -24,6 +25,11 @@ import (
 
 // ErrNotLeader means the write must be sent to the leader instead.
 var ErrNotLeader = errors.New("this node is not the leader")
+
+// ErrCorruptLocalData means every snapshot on this node's disk failed its
+// checksum, so the node cannot rebuild its data by itself. It can be healed by
+// quarantining its data directory and re-syncing from the rest of the cluster.
+var ErrCorruptLocalData = errors.New("local Raft data is corrupt")
 
 // nodePrefix marks reserved keys that store each node's HTTP address.
 // Cluster membership is itself replicated data, so every node can find
@@ -37,14 +43,23 @@ type Config struct {
 	HTTPAddr  string // URL other nodes use for HTTP, for example "http://localhost:8081"
 	Dir       string // where this node keeps its Raft log and snapshots
 	Bootstrap bool   // true only for the very first node of a new cluster
+
+	ScrubEvery time.Duration // how often the background scrubber runs (0 = never)
 }
 
 // Node is one member of the cluster.
 type Node struct {
-	cfg   Config
-	raft  *raft.Raft
-	store *store.Store
-	db    *raftboltdb.BoltStore
+	cfg       Config
+	raft      *raft.Raft
+	store     *store.Store
+	db        *raftboltdb.BoltStore
+	snaps     *raft.FileSnapshotStore
+	transport *raft.NetworkTransport
+
+	scrubMu   sync.Mutex
+	lastScrub ScrubReport
+	totals    scrubTotals
+	stopScrub chan struct{}
 }
 
 // Start starts a node. A brand-new node with Bootstrap=true forms a
@@ -86,6 +101,10 @@ func Start(cfg Config) (*Node, error) {
 	r, err := raft.NewRaft(rc, &fsm{store: st}, db, db, snaps, transport)
 	if err != nil {
 		db.Close()
+		transport.Close()
+		if strings.Contains(err.Error(), "failed to load any existing snapshots") {
+			return nil, fmt.Errorf("%w: %v", ErrCorruptLocalData, err)
+		}
 		return nil, err
 	}
 
@@ -101,8 +120,14 @@ func Start(cfg Config) (*Node, error) {
 		}
 	}
 
-	n := &Node{cfg: cfg, raft: r, store: st, db: db}
+	n := &Node{
+		cfg: cfg, raft: r, store: st, db: db, snaps: snaps, transport: transport,
+		stopScrub: make(chan struct{}),
+	}
 	go n.announceWhenLeader()
+	if cfg.ScrubEvery > 0 {
+		go n.scrubLoop(cfg.ScrubEvery)
+	}
 	return n, nil
 }
 
@@ -170,8 +195,12 @@ func (n *Node) LeaderHTTP() (string, error) {
 	return addr, nil
 }
 
-// Join adds a new node to the cluster. Only works on the leader.
-func (n *Node) Join(id, raftAddr, httpAddr string) error {
+// Join adds a node to the cluster. Only works on the leader.
+//
+// fresh=true means the node lost its data (it was healed by wiping its
+// corrupt data directory). It is removed and added again, so it cannot use a
+// vote it no longer remembers casting.
+func (n *Node) Join(id, raftAddr, httpAddr string, fresh bool) error {
 	if !n.IsLeader() {
 		return ErrNotLeader
 	}
@@ -185,6 +214,12 @@ func (n *Node) Join(id, raftAddr, httpAddr string) error {
 			already = true // a restarted node joining again: nothing to change
 		}
 	}
+	if already && fresh {
+		if err := n.raft.RemoveServer(raft.ServerID(id), 0, 0).Error(); err != nil {
+			return err
+		}
+		already = false
+	}
 	if !already {
 		if err := n.raft.AddVoter(raft.ServerID(id), raft.ServerAddress(raftAddr), 0, 0).Error(); err != nil {
 			return err
@@ -195,13 +230,14 @@ func (n *Node) Join(id, raftAddr, httpAddr string) error {
 
 // Status is a summary of this node's view of the cluster.
 type Status struct {
-	ID      string   `json:"id"`
-	State   string   `json:"state"` // Leader, Follower or Candidate
-	Leader  string   `json:"leader"`
-	Term    string   `json:"term"`
-	Applied uint64   `json:"applied_index"`
-	Keys    int      `json:"keys"`
-	Members []string `json:"members"`
+	ID      string      `json:"id"`
+	State   string      `json:"state"` // Leader, Follower or Candidate
+	Leader  string      `json:"leader"`
+	Term    string      `json:"term"`
+	Applied uint64      `json:"applied_index"`
+	Keys    int         `json:"keys"`
+	Members []string    `json:"members"`
+	Scrub   ScrubStatus `json:"scrub"`
 }
 
 // Status returns this node's view of the cluster.
@@ -225,11 +261,24 @@ func (n *Node) Status() any {
 		}
 		sort.Strings(st.Members)
 	}
+	n.scrubMu.Lock()
+	st.Scrub = ScrubStatus{Last: n.lastScrub, Totals: n.totals}
+	n.scrubMu.Unlock()
 	return st
+}
+
+// Snapshot asks Raft to take a snapshot now (normally it happens every ~1000 writes).
+func (n *Node) Snapshot() error {
+	err := n.raft.Snapshot().Error()
+	if errors.Is(err, raft.ErrNothingNewToSnapshot) {
+		return nil // the latest snapshot is already up to date
+	}
+	return err
 }
 
 // Shutdown stops this node.
 func (n *Node) Shutdown() error {
+	close(n.stopScrub)
 	err := n.raft.Shutdown().Error()
 	n.db.Close()
 	return err

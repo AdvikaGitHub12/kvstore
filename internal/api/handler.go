@@ -9,8 +9,10 @@
 //
 // In cluster mode, also:
 //
-//	GET    /status      -> this node's view of the cluster
-//	POST   /join        body {"id":"..","raft":"..","http":".."} -> 204
+//	GET    /status          -> this node's view of the cluster
+//	POST   /join            body {"id":"..","raft":"..","http":"..","fresh":false} -> 204
+//	POST   /admin/snapshot  -> take a Raft snapshot now
+//	POST   /admin/scrub     -> run the scrubber now and return its report
 //
 // Writes sent to a follower are forwarded to the leader automatically.
 package api
@@ -39,8 +41,10 @@ type Backend interface {
 type Cluster interface {
 	IsLeader() bool
 	LeaderHTTP() (string, error)
-	Join(id, raftAddr, httpAddr string) error
+	Join(id, raftAddr, httpAddr string, fresh bool) error
 	Status() any
+	Snapshot() error
+	Scrub() cluster.ScrubReport
 }
 
 // Handler connects HTTP requests to the backend.
@@ -64,6 +68,8 @@ func New(b Backend) http.Handler {
 		h.cluster = c
 		mux.HandleFunc("GET /status", h.status)
 		mux.HandleFunc("POST /join", h.join)
+		mux.HandleFunc("POST /admin/snapshot", h.snapshot)
+		mux.HandleFunc("POST /admin/scrub", h.scrub)
 	}
 
 	return mux
@@ -79,9 +85,10 @@ type getResponse struct {
 }
 
 type joinRequest struct {
-	ID   string `json:"id"`
-	Raft string `json:"raft"`
-	HTTP string `json:"http"`
+	ID    string `json:"id"`
+	Raft  string `json:"raft"`
+	HTTP  string `json:"http"`
+	Fresh bool   `json:"fresh"` // the node lost its data and is re-syncing
 }
 
 func (h *Handler) health(w http.ResponseWriter, r *http.Request) {
@@ -150,11 +157,25 @@ func (h *Handler) join(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, `body must be JSON like {"id":"..","raft":"..","http":".."}`)
 		return
 	}
-	if err := h.cluster.Join(req.ID, req.Raft, req.HTTP); err != nil {
+	if err := h.cluster.Join(req.ID, req.Raft, req.HTTP, req.Fresh); err != nil {
 		writeWriteError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// snapshot runs on THIS node (every node keeps its own snapshots).
+func (h *Handler) snapshot(w http.ResponseWriter, r *http.Request) {
+	if err := h.cluster.Snapshot(); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// scrub runs on THIS node and returns what it found.
+func (h *Handler) scrub(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, h.cluster.Scrub())
 }
 
 // forwardToLeader sends the request on to the leader if this node is a

@@ -46,6 +46,7 @@ func main() {
 	dir := flag.String("dir", "", "cluster mode: data directory (default data/<id>)")
 	bootstrap := flag.Bool("bootstrap", false, "cluster mode: start a brand-new cluster with this node as its first member")
 	join := flag.String("join", "", "cluster mode: HTTP URL of any existing member to join, for example http://localhost:8081")
+	scrubEvery := flag.Duration("scrub-every", time.Minute, "cluster mode: how often to verify snapshot checksums on disk (0 = never)")
 	flag.Parse()
 
 	var backend api.Backend
@@ -69,15 +70,34 @@ func main() {
 		if *dir == "" {
 			*dir = filepath.Join("data", *id)
 		}
-		node, err := cluster.Start(cluster.Config{
+		cfg := cluster.Config{
 			ID: *id, RaftAddr: *raftAddr, HTTPAddr: *httpAdv, Dir: *dir, Bootstrap: *bootstrap,
-		})
+			ScrubEvery: *scrubEvery,
+		}
+		node, err := cluster.Start(cfg)
+
+		// Self-healing on startup: if this node's data on disk is corrupt, keep
+		// it aside, start empty and copy everything back from a healthy replica.
+		fresh := false
+		if errors.Is(err, cluster.ErrCorruptLocalData) && *join != "" {
+			moved, qerr := cluster.Quarantine(*dir)
+			if qerr != nil {
+				log.Fatalf("quarantine corrupt data: %v", qerr)
+			}
+			log.Printf("SELF-HEAL: local data is corrupt; moved it to %s and re-syncing from the cluster", moved)
+			cfg.Bootstrap = false
+			node, err = cluster.Start(cfg)
+			fresh = true
+		}
 		if err != nil {
+			if errors.Is(err, cluster.ErrCorruptLocalData) {
+				log.Fatalf("start node: %v (start with -join <any healthy member> to heal from the cluster)", err)
+			}
 			log.Fatalf("start node: %v", err)
 		}
 		log.Printf("cluster mode: node %s, raft %s, data in %s", *id, *raftAddr, *dir)
 		if *join != "" {
-			go joinCluster(*join, *id, *raftAddr, *httpAdv)
+			go joinCluster(*join, *id, *raftAddr, *httpAdv, fresh)
 		}
 		backend, shutdown = node, func() { node.Shutdown() }
 	}
@@ -114,8 +134,8 @@ func main() {
 
 // joinCluster asks an existing member to add this node, retrying until it works
 // (the other node may still be starting up).
-func joinCluster(memberURL, id, raftAddr, httpAddr string) {
-	body, _ := json.Marshal(map[string]string{"id": id, "raft": raftAddr, "http": httpAddr})
+func joinCluster(memberURL, id, raftAddr, httpAddr string, fresh bool) {
+	body, _ := json.Marshal(map[string]any{"id": id, "raft": raftAddr, "http": httpAddr, "fresh": fresh})
 	url := strings.TrimSuffix(memberURL, "/") + "/join"
 
 	for attempt := 1; attempt <= 30; attempt++ {
