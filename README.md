@@ -2,139 +2,137 @@
 
 A self-healing, distributed key-value store written in Go.
 
-> **Status:** Milestone 3 (core) complete: write-ahead log with CRC32 checksums, crash recovery, atomic snapshots with log compaction, HTTP API, tests and benchmarks.
+> **Status:** Milestone 4 complete: 3-node Raft cluster with automatic leader election and failover, on top of a checksummed write-ahead log and atomic snapshots.
 
 ## Features (so far)
 
-- Thread-safe in-memory store using `sync.RWMutex` (parallel reads, exclusive writes)
-- **Write-ahead log (WAL):** every change is written to disk and `fsync`ed *before* it is applied, then replayed on startup, so data survives restarts and crashes
-- **Crash recovery:** a half-written last record (crash mid-write) is detected, skipped and trimmed
-- **Corruption detection:** every log record and snapshot carries a CRC32 checksum; corrupted data stops startup instead of being served
-- **Snapshots + log compaction:** the full data set is periodically saved to `snapshot.json` and the log is emptied, so the log does not grow forever and startup stays fast
-- **Atomic snapshot writes:** write to a temp file, `fsync`, then `rename`, so a crash never leaves a half-written snapshot
-- REST-style HTTP API: `GET`, `PUT`, `DELETE`, plus a `/health` check
-- Correct error handling: returns `500` if a write could not be saved to disk (never acknowledges unsaved data)
-- Input safety: 1 MB request body limit, read/write timeouts
-- Graceful shutdown on `SIGINT` / `SIGTERM` with a final snapshot (ready for Kubernetes)
-- Unit, HTTP, WAL recovery, corruption and snapshot tests, a 100-goroutine concurrency test, and race-detector checks
+**Replication (Raft)**
+- 3-node cluster using [`hashicorp/raft`](https://github.com/hashicorp/raft): one leader, two followers
+- A write is acknowledged only after a **majority** of nodes has it on disk
+- **Automatic failover:** if the leader dies, the others elect a new one in about 1–2 seconds; no data is lost and writes keep working
+- **Catch-up:** a node that was down receives the writes it missed when it comes back
+- **Leader forwarding:** writes sent to any node are forwarded to the current leader
+- Cluster membership is itself replicated: each node's HTTP address is stored in the Raft log, so every node can find the leader
 
-## Quick start
+**Storage engine**
+- Thread-safe in-memory store using `sync.RWMutex`
+- **Write-ahead log** with `fsync` before acknowledging, crash recovery for torn writes
+- **CRC32 checksums** on every log record and snapshot: corrupted data stops startup instead of being served
+- **Atomic snapshots** (temp file + `fsync` + `rename`) with log compaction; Raft snapshots reuse the same checksummed format
 
-Requires Go 1.22+.
+**Operations**
+- REST-style HTTP API plus `/status` and `/health`
+- Correct status codes: `400` bad input, `404` missing key, `500` write failed, `503` no leader / leader changed (retry)
+- Graceful shutdown on `SIGINT` / `SIGTERM`, request size limits and timeouts
+- Tests: unit, HTTP, WAL recovery, corruption, snapshots, and a 3-node **failover test**, all under Go's race detector
 
-```bash
-make run          # start the server on :8080 (data stored in data/)
-```
+## Quick start: 3-node cluster
 
-In another terminal:
-
-```bash
-curl -X PUT localhost:8080/key/city -d '{"value":"pune"}'   # 204 No Content
-curl localhost:8080/key/city                               # {"key":"city","value":"pune"}
-curl localhost:8080/key/missing                            # 404 {"error":"key not found"}
-curl -X DELETE localhost:8080/key/city                     # 204 No Content
-curl localhost:8080/health                                 # ok
-```
-
-### Restart demo
+Requires Go 1.22+. Run each node in its own terminal:
 
 ```bash
-curl -X PUT localhost:8080/key/city -d '{"value":"pune"}'
-# stop the server (Ctrl+C) and start it again with: make run
-#   -> "loaded 1 keys from data"
-curl localhost:8080/key/city   # {"key":"city","value":"pune"}  (data survived)
+make clean   # optional: start from an empty cluster
+make node1   # http :8081, raft :9081, starts a new cluster
+make node2   # http :8082, raft :9082, joins node1
+make node3   # http :8083, raft :9083, joins node1
 ```
 
-### Corruption demo
+In a fourth terminal:
 
 ```bash
-go run ./cmd/server -snapshot-every 0      # snapshots only on shutdown
-curl -X PUT localhost:8080/key/city -d '{"value":"pune"}'
-curl -X PUT localhost:8080/key/role -d '{"value":"sde"}'
-# kill the server without a clean shutdown (close its terminal), then flip one letter on "disk":
-sed -i 's/pune/puna/' data/wal.log
-make run
-#   -> open store: wal: corrupt record at line 1 (checksum mismatch or bad data)
+curl localhost:8081/status
+# {"id":"node1","state":"Leader","leader":"node1","term":"2",...,"members":["node1","node2","node3"]}
+
+curl -X PUT localhost:8082/key/city -d '{"value":"pune"}'   # sent to a follower, forwarded to the leader
+curl localhost:8083/key/city                               # {"key":"city","value":"pune"}  on every node
 ```
 
-`"puna"` is still valid JSON, so without checksums the store would have silently served the wrong value.
-
-### Snapshot demo
+### Failover demo
 
 ```bash
-go run ./cmd/server -snapshot-every 3
-for k in a b c d e; do curl -X PUT localhost:8080/key/$k -d '{"value":"1"}'; done
-cat data/snapshot.json   # 2d826887 {"a":"1","b":"1","c":"1"}   <- taken after 3 writes
-cat data/wal.log         # only d and e                          <- log was compacted
+# stop node1 (the leader) with Ctrl+C
+curl localhost:8083/status          # "leader":"node3" (or node2), "term":"3"  <- new election
+curl localhost:8083/key/city        # {"key":"city","value":"pune"}            <- no data lost
+curl -X PUT localhost:8083/key/role -d '{"value":"sre"}'                       # writes still work (2 of 3)
+
+make node1                          # restart node1
+curl localhost:8081/key/role        # {"key":"role","value":"sre"}             <- caught up
+curl localhost:8081/status          # "state":"Follower","leader":"node3"
 ```
 
-### Options
+## Single-node mode
 
-| Flag              | Default        | Meaning                                                    |
-|-------------------|----------------|------------------------------------------------------------|
-| `-addr`           | `:8080`        | Address to listen on                                       |
-| `-data`           | `data/wal.log` | Path to the write-ahead log (snapshot is stored next to it) |
-| `-snapshot-every` | `1000`         | Take a snapshot after this many log records (0 = only on shutdown) |
+Without `-id`, the server runs as a single node with its own write-ahead log (Milestones 1–3):
+
+```bash
+make run     # http :8080, data in data/wal.log + data/snapshot.json
+```
 
 ## API
 
-| Method | Path         | Body              | Success           | Errors |
-|--------|--------------|-------------------|-------------------|--------|
-| GET    | `/health`    | n/a               | `200 ok`          | n/a    |
-| GET    | `/key/{key}` | n/a               | `200` key + value | `404` not found |
-| PUT    | `/key/{key}` | `{"value":"..."}` | `204`             | `400` invalid JSON, `500` disk write failed |
-| DELETE | `/key/{key}` | n/a               | `204`             | `500` disk write failed |
+| Method | Path         | Body                                 | Success           | Errors |
+|--------|--------------|--------------------------------------|-------------------|--------|
+| GET    | `/health`    | n/a                                  | `200 ok`          | n/a    |
+| GET    | `/key/{key}` | n/a                                  | `200` key + value | `404` not found |
+| PUT    | `/key/{key}` | `{"value":"..."}`                    | `204`             | `400` bad input, `503` no leader, `500` write failed |
+| DELETE | `/key/{key}` | n/a                                  | `204`             | `503` no leader, `500` write failed |
+| GET    | `/status`    | n/a (cluster mode)                   | `200` node + cluster info | n/a |
+| POST   | `/join`      | `{"id":"..","raft":"..","http":".."}` (cluster mode) | `204` | `400`, `503` |
 
-## How durability works
+Keys starting with `_` are reserved for cluster metadata.
+
+## How it works
 
 ```
-PUT /key/city {"value":"pune"}
-        │
-        ▼
-1. append  2cb7bb95 {"op":"put","key":"city","value":"pune"}  to data/wal.log
-           └─ CRC32 checksum of the record
-2. fsync: force it from the OS cache onto the disk
-3. update the in-memory map
-4. reply 204 to the client          ← only after the data is safe on disk
-
-Every N records (and on shutdown):
-5. write all data to snapshot.json.tmp, fsync, rename to snapshot.json (atomic)
-6. empty wal.log
-
-On startup: load snapshot.json (verify checksum), then replay wal.log on top of it.
+             PUT /key/city                   (sent to any node)
+                  │
+   follower ──────┘ forwards to the leader
+                  ▼
+          ┌──────────────┐  1. append to Raft log (raft.db, fsync)
+          │    LEADER    │  2. send to followers
+          └──────┬───────┘
+          ┌──────┴───────┐
+          ▼              ▼
+     ┌─────────┐    ┌─────────┐   3. followers append + fsync, reply OK
+     │follower │    │follower │
+     └─────────┘    └─────────┘
+                  │
+   4. majority (2 of 3) has it → committed
+   5. every node applies it to its in-memory store (the Raft "FSM")
+   6. client gets 204
 ```
 
-**Torn write vs corruption.** If only the *last* log record is broken, it is treated as a crash in the
-middle of a write: that record was never acknowledged, so it is dropped and trimmed. A broken record
-*before* the last one cannot be explained by a crash, so it is reported as corruption and the server
-refuses to start.
+**Leader election.** The leader sends heartbeats. If followers stop hearing them, one becomes a
+*candidate*, starts a new *term* and asks for votes. A candidate needs a majority, so two leaders can
+never be elected in the same term, even if the network splits.
 
-**Crash between steps 5 and 6.** The snapshot is saved *before* the log is emptied. If the process crashes
-in between, the old log is replayed on top of the new snapshot. Re-applying a put or delete that is already
-included changes nothing, so the result is the same.
+**Why 3 nodes.** A majority of 3 is 2, so the cluster tolerates 1 failed node. A node cut off on its own
+cannot reach a majority, so it cannot accept writes, which prevents two different versions of the data.
 
-**Snapshot frequency.** A snapshot is only taken once the log is at least as long as the data set, so the
-cost of rewriting a large snapshot is spread across at least as many writes.
+**Reads** are served from the local copy of whichever node you ask. On a follower this can be a few
+milliseconds behind the leader (a deliberate trade-off for speed; reading through the leader would make
+every read up to date).
 
 ## Project layout
 
 ```
-cmd/server/          program entry point (flags, server, graceful shutdown)
-internal/store/      thread-safe key-value store, snapshot scheduling + tests + benchmarks
-internal/wal/        write-ahead log: checksums, append, fsync, replay, crash recovery + tests
-internal/snapshot/   atomic, checksummed snapshots + tests
-internal/api/        HTTP handlers + tests
+cmd/server/          entry point: single-node or cluster mode, graceful shutdown, auto-join
+internal/cluster/    Raft node (start, join, apply, status), FSM, failover test
+internal/api/        HTTP handlers, leader forwarding + tests
+internal/store/      thread-safe key-value store + tests + benchmarks
+internal/wal/        single-node write-ahead log: checksums, fsync, crash recovery + tests
+internal/snapshot/   atomic, checksummed snapshots (used by both modes) + tests
 ```
 
 ## Testing
 
 ```bash
-make test    # all tests
+make test    # all tests, including the 3-node failover test (~5 s)
 make race    # same, with Go's race detector
 make bench   # benchmarks
 ```
 
-## Benchmarks
+## Benchmarks (single node)
 
 Measured on an Intel Core i5-1335U, Go 1.27, WSL2:
 
@@ -144,20 +142,16 @@ Measured on an Intel Core i5-1335U, Go 1.27, WSL2:
 | Put (memory only)  | 636 ns      | 1 per op    | exclusive lock |
 | Put (with WAL)     | 2,565 ns    | 4 per op    | JSON encode + write + `fsync` |
 
-**Durability costs about 4× per write here.** On WSL2, `fsync` is unusually fast because the Linux disk is a
-virtual disk file managed by Windows, which can acknowledge a flush early. On a native Linux server with
-an SSD, an `fsync` typically takes 0.05–several ms, so the real cost is much higher. Batching several
-writes per `fsync` (group commit) is the usual fix.
+On WSL2, `fsync` is unusually fast because the Linux disk is a virtual disk managed by Windows. On a
+native Linux server with an SSD, an `fsync` typically takes 0.05–several ms, so the real cost is higher.
 
 ## Roadmap
 
 - [x] **M1:** In-memory store, HTTP API, tests, benchmarks
 - [x] **M2:** Write-ahead log: data survives restarts
-- [ ] **M3:** Integrity and compaction
-  - [x] CRC32 checksums on every log record and snapshot
-  - [x] Atomic snapshots + log compaction
-  - [ ] Background scrubber
-- [ ] **M4:** Raft replication: 3 nodes, automatic leader failover
+- [x] **M3:** CRC32 checksums, atomic snapshots + log compaction
+- [x] **M4:** Raft replication: 3 nodes, automatic leader failover
+- [ ] **M4.5:** Self-healing scrubber: detect local corruption and repair from a healthy replica
 - [ ] **M5:** Docker + docker-compose cluster
 - [ ] **M6:** Kubernetes deployment (StatefulSet)
 - [ ] **M7:** Prometheus + Grafana monitoring, SLOs, ML-based failure prediction
