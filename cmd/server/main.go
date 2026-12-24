@@ -2,7 +2,7 @@
 //
 // Usage:
 //
-//	go run ./cmd/server -addr :8080 -data data/wal.log
+//	go run ./cmd/server -addr :8080 -data data/wal.log -snapshot-every 1000
 package main
 
 import (
@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 func main() {
 	addr := flag.String("addr", ":8080", "address to listen on")
 	dataPath := flag.String("data", "data/wal.log", "path to the write-ahead log file")
+	snapEvery := flag.Int("snapshot-every", store.DefaultSnapshotEvery, "take a snapshot after this many log records (0 = only on shutdown)")
 	flag.Parse()
 
 	s, err := store.Open(*dataPath)
@@ -30,7 +32,8 @@ func main() {
 		log.Fatalf("open store: %v", err)
 	}
 	defer s.Close()
-	log.Printf("loaded %d keys from %s", s.Len(), *dataPath)
+	s.SetSnapshotEvery(*snapEvery)
+	log.Printf("loaded %d keys from %s", s.Len(), filepath.Dir(*dataPath))
 
 	srv := &http.Server{
 		Addr:         *addr,

@@ -113,6 +113,17 @@ func (w *WAL) Replay(fn func(Record)) error {
 	return nil
 }
 
+// Reset empties the log. Called right after a snapshot has been saved,
+// because every record in the log is now included in the snapshot.
+func (w *WAL) Reset() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.f.Truncate(0); err != nil {
+		return err
+	}
+	return w.f.Sync()
+}
+
 // Close closes the log file.
 func (w *WAL) Close() error {
 	return w.f.Close()
