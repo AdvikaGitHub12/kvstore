@@ -115,7 +115,7 @@ func Start(cfg Config) (*Node, error) {
 		}
 		if !has { // only bootstrap once, never on a restart
 			r.BootstrapCluster(raft.Configuration{Servers: []raft.Server{
-				{ID: rc.LocalID, Address: transport.LocalAddr()},
+				{ID: rc.LocalID, Address: raft.ServerAddress(cfg.RaftAddr)},
 			}})
 		}
 	}

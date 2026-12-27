@@ -1,0 +1,49 @@
+# A 3-node kvstore cluster. Start it with:  docker compose up --build -d
+#
+# Inside Docker, every node uses the same ports (HTTP 8080, Raft 9000) and
+# finds the others by name (node1, node2, node3). On your computer, the HTTP
+# ports are 8081, 8082 and 8083, like the Makefile cluster.
+
+x-node: &node
+  build: .
+  image: kvstore:latest
+  restart: unless-stopped
+  stop_grace_period: 10s
+
+services:
+  node1:
+    <<: *node
+    container_name: node1
+    command: ["-id", "node1", "-addr", ":8080", "-raft", "node1:9000",
+              "-advertise", "http://node1:8080", "-dir", "/data/node",
+              "-bootstrap", "-scrub-every", "10s"]
+    ports: ["8081:8080"]
+    volumes: ["node1-data:/data"]
+
+  node2:
+    <<: *node
+    container_name: node2
+    command: ["-id", "node2", "-addr", ":8080", "-raft", "node2:9000",
+              "-advertise", "http://node2:8080", "-dir", "/data/node",
+              "-join", "http://node1:8080", "-scrub-every", "10s"]
+    ports: ["8082:8080"]
+    volumes: ["node2-data:/data"]
+    depends_on:
+      node1: { condition: service_healthy }
+
+  node3:
+    <<: *node
+    container_name: node3
+    command: ["-id", "node3", "-addr", ":8080", "-raft", "node3:9000",
+              "-advertise", "http://node3:8080", "-dir", "/data/node",
+              "-join", "http://node1:8080", "-scrub-every", "10s"]
+    ports: ["8083:8080"]
+    volumes: ["node3-data:/data"]
+    depends_on:
+      node1: { condition: service_healthy }
+
+# Named volumes keep each node's data when containers are stopped or recreated.
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:

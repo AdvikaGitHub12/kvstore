@@ -1,4 +1,4 @@
-.PHONY: run test race bench build node1 node2 node3 clean
+.PHONY: run test race bench build node1 node2 node3 clean up down reset ps logs
 
 run:
 	go run ./cmd/server -addr :8080
@@ -27,3 +27,19 @@ node3:
 
 clean:
 	rm -rf data bin
+
+# Docker cluster (Milestone 5): all 3 nodes with one command.
+up:
+	docker compose up --build -d
+
+down:
+	docker compose down
+
+reset:
+	docker compose down -v
+
+ps:
+	docker compose ps
+
+logs:
+	docker compose logs -f

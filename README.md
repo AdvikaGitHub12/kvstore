@@ -2,7 +2,7 @@
 
 A self-healing, distributed key-value store written in Go.
 
-> **Status:** Milestone 4.5 complete: 3-node Raft cluster with automatic failover, plus a background scrubber that detects on-disk corruption and repairs it from the replicated state or from a healthy replica.
+> **Status:** Milestone 5 complete: 3-node Raft cluster with automatic failover and a self-healing scrubber, packaged as a 26 MB Docker image and started with one command.
 
 ## Features (so far)
 
@@ -11,7 +11,7 @@ A self-healing, distributed key-value store written in Go.
 - A write is acknowledged only after a **majority** of nodes has it on disk
 - **Automatic failover:** if the leader dies, the others elect a new one in about 1–2 seconds; no data is lost and writes keep working
 - **Catch-up:** a node that was down receives the writes it missed when it comes back
-- **Leader forwarding:** writes sent to any node are forwarded to the current leader
+- **Leader forwarding:** writes (and join requests) sent to any node are forwarded to the current leader
 - Cluster membership is itself replicated: each node's HTTP address is stored in the Raft log, so every node can find the leader
 
 **Self-healing**
@@ -27,13 +27,86 @@ A self-healing, distributed key-value store written in Go.
 - **CRC32 checksums** on every log record and snapshot: corrupted data is never served
 - **Atomic snapshots** (temp file + `fsync` + `rename`) with log compaction; Raft snapshots reuse the same checksummed format
 
+**Deployment (Docker)**
+- **Multi-stage Dockerfile:** builds in a Go image, ships only the static binary on Alpine (**26 MB** image)
+- Runs as a **non-root** user, with a Docker **health check** on `/health`
+- **docker-compose:** 3 nodes, a private network where nodes find each other by name, one **named volume** per node so data survives restarts
+- node2 and node3 start only once node1 is **healthy**
+- Nodes are addressed by **hostname**, not IP, so a container that restarts with a new IP rejoins correctly
+- `SIGTERM` from `docker stop` triggers a graceful shutdown
+
 **Operations**
 - REST-style HTTP API plus `/status`, `/health` and admin endpoints
 - Correct status codes: `400` bad input, `404` missing key, `500` write failed, `503` no leader / leader changed (retry)
-- Graceful shutdown on `SIGINT` / `SIGTERM`, request size limits and timeouts
+- Request size limits and timeouts
 - Tests: unit, HTTP, WAL recovery, corruption, snapshots, 3-node **failover**, and **scrubber repair**, all under Go's race detector
 
-## Quick start: 3-node cluster
+## Quick start: Docker (recommended)
+
+Requires Docker with Compose.
+
+```bash
+make up      # build the image and start node1, node2, node3 in the background
+make ps      # all three should be "Up (healthy)"
+```
+
+```bash
+curl localhost:8081/status
+# {"id":"node1","state":"Leader","leader":"node1","term":"2",...,"members":["node1","node2","node3"]}
+
+curl -X PUT localhost:8082/key/city -d '{"value":"pune"}'   # sent to a follower, forwarded to the leader
+curl localhost:8083/key/city                               # {"key":"city","value":"pune"}  on every node
+```
+
+| Command      | What it does |
+|--------------|--------------|
+| `make up`    | Build the image and start the cluster |
+| `make ps`    | Show the containers and their health |
+| `make logs`  | Follow the logs of all nodes (Ctrl+C stops following, not the nodes) |
+| `make down`  | Stop and remove the containers, **keep the data** |
+| `make reset` | Stop the containers and **delete the data** volumes |
+
+### Failover demo
+
+```bash
+docker stop node1                   # kill the leader
+curl localhost:8082/status          # "leader":"node2" (or node3), "term":"3"  <- new election
+curl localhost:8083/key/city        # {"key":"city","value":"pune"}            <- no data lost
+curl -X PUT localhost:8083/key/role -d '{"value":"sre"}'                       # writes still work (2 of 3)
+
+docker start node1                  # bring it back
+curl localhost:8081/key/role        # {"key":"role","value":"sre"}             <- caught up
+curl localhost:8081/status          # "state":"Follower","leader":"node2"
+```
+
+### Self-healing demo: corrupt a node's disk
+
+```bash
+curl -X POST localhost:8083/admin/snapshot      # node3 writes a snapshot now
+docker stop node3
+# silently corrupt every snapshot in node3's volume:
+docker run --rm -v kvstore_node3-data:/data alpine \
+  sh -c "sed -i 's/pune/puna/' /data/node/snapshots/*/state.bin"
+docker start node3
+docker logs node3 2>&1 | grep -E "CRC|SELF-HEAL|joined"
+#   raft: failed to open snapshot ... error="CRC mismatch"
+#   SELF-HEAL: local data is corrupt; moved it to /data/node.corrupt-... and re-syncing from the cluster
+#   joined the cluster via http://node1:8080
+curl localhost:8083/key/city                    # {"key":"city","value":"pune"}   <- healed from the other nodes
+```
+
+The scrubber also repairs corruption **while a node is running** (it checks every 10 s in this setup):
+
+```bash
+curl -X POST localhost:8082/admin/snapshot
+docker run --rm -v kvstore_node2-data:/data alpine \
+  sh -c "sed -i 's/pune/puna/' /data/node/snapshots/*/state.bin"
+docker logs node2 2>&1 | grep scrubber
+#   scrubber: snapshot ... is CORRUPT: CRC mismatch
+#   scrubber: repaired 1 corrupt snapshot(s) from the replicated state
+```
+
+## Quick start: without Docker
 
 Requires Go 1.22+. Run each node in its own terminal:
 
@@ -44,63 +117,9 @@ make node2   # http :8082, raft :9082, joins node1
 make node3   # http :8083, raft :9083, joins node1
 ```
 
-In a fourth terminal:
+The same demos work; stop a node with Ctrl+C, and its data is in `data/node1`, `data/node2`, `data/node3`.
 
-```bash
-curl localhost:8081/status
-# {"id":"node1","state":"Leader","leader":"node1","term":"2",...,"members":["node1","node2","node3"]}
-
-curl -X PUT localhost:8082/key/city -d '{"value":"pune"}'   # sent to a follower, forwarded to the leader
-curl localhost:8083/key/city                               # {"key":"city","value":"pune"}  on every node
-```
-
-### Failover demo
-
-```bash
-# stop node1 (the leader) with Ctrl+C
-curl localhost:8083/status          # "leader":"node3" (or node2), "term":"3"  <- new election
-curl localhost:8083/key/city        # {"key":"city","value":"pune"}            <- no data lost
-curl -X PUT localhost:8083/key/role -d '{"value":"sre"}'                       # writes still work (2 of 3)
-
-make node1                          # restart node1
-curl localhost:8081/key/role        # {"key":"role","value":"sre"}             <- caught up
-curl localhost:8081/status          # "state":"Follower","leader":"node3"
-```
-
-### Self-healing demo 1: corruption while running
-
-The Makefile runs the scrubber every 10 seconds (the default is every minute).
-
-```bash
-curl -X POST localhost:8082/admin/snapshot                    # node2 writes a snapshot now
-sed -i 's/pune/puna/' data/node2/snapshots/*/state.bin       # silently corrupt it on disk
-# within 10 s, node2 logs:
-#   scrubber: snapshot 2-9-... is CORRUPT: CRC mismatch
-#   scrubber: repaired 1 corrupt snapshot(s) from the replicated state
-curl localhost:8082/status          # "scrub":{...,"totals":{"runs":43,"corrupt":1,"repaired":1}}
-```
-
-### Self-healing demo 2: corrupt disk on startup
-
-```bash
-curl -X POST localhost:8083/admin/snapshot
-# stop node3 with Ctrl+C, then corrupt every snapshot it has:
-sed -i 's/pune/puna/' data/node3/snapshots/*/state.bin
-make node3
-#   raft: failed to open snapshot ... error="CRC mismatch"
-#   SELF-HEAL: local data is corrupt; moved it to data/node3.corrupt-... and re-syncing from the cluster
-#   joined the cluster via http://localhost:8081
-ls -d data/node3*                   # data/node3  data/node3.corrupt-1798126429
-curl localhost:8083/key/city        # {"key":"city","value":"pune"}   <- healed from the other nodes
-```
-
-## Single-node mode
-
-Without `-id`, the server runs as a single node with its own write-ahead log (Milestones 1–3):
-
-```bash
-make run     # http :8080, data in data/wal.log + data/snapshot.json
-```
+Without `-id`, the server runs as a single node with its own write-ahead log (Milestones 1–3): `make run`.
 
 ## API
 
@@ -164,6 +183,11 @@ makes it repairable:
         └─► quarantine data dir ─► start empty ─► re-join (fresh) ─► leader sends full copy
 ```
 
+**In Docker.** Each node is a container on a private network, listening on HTTP 8080 and Raft 9000 and
+reaching the others as `node1:9000`, `node2:9000`, `node3:9000`. Your computer reaches them on ports
+8081–8083. Each node's Raft log and snapshots live in its own named volume (`/data/node`), so
+`docker stop`, `docker start` and `make down` / `make up` keep the data.
+
 ## Project layout
 
 ```
@@ -173,6 +197,8 @@ internal/api/        HTTP handlers, leader forwarding, admin endpoints + tests
 internal/store/      thread-safe key-value store + tests + benchmarks
 internal/wal/        single-node write-ahead log: checksums, fsync, crash recovery + tests
 internal/snapshot/   atomic, checksummed snapshots (used by both modes) + tests
+Dockerfile           multi-stage build: Go builder -> 26 MB Alpine image, non-root, health check
+docker-compose.yml   3-node cluster with named volumes and health-gated startup
 ```
 
 ## Testing
@@ -203,7 +229,7 @@ native Linux server with an SSD, an `fsync` typically takes 0.05–several ms, s
 - [x] **M3:** CRC32 checksums, atomic snapshots + log compaction
 - [x] **M4:** Raft replication: 3 nodes, automatic leader failover
 - [x] **M4.5:** Self-healing scrubber: detect local corruption and repair from a healthy replica
-- [ ] **M5:** Docker + docker-compose cluster
+- [x] **M5:** Docker image + docker-compose cluster
 - [ ] **M6:** Kubernetes deployment (StatefulSet)
 - [ ] **M7:** Prometheus + Grafana monitoring, SLOs, ML-based failure prediction
 - [ ] **M8:** Chaos tests, LLM-written incident reports, CI
