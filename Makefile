@@ -1,4 +1,4 @@
-.PHONY: run test race bench build node1 node2 node3 clean up down reset ps logs
+.PHONY: run test race bench build node1 node2 node3 clean up down reset ps logs k8s-up k8s-ps k8s-down k8s-reset
 
 run:
 	go run ./cmd/server -addr :8080
@@ -43,3 +43,19 @@ ps:
 
 logs:
 	docker compose logs -f
+
+# Kubernetes (Milestone 6): StatefulSet on the local cluster (Docker Desktop).
+k8s-up:
+	docker build -t kvstore:latest .
+	kubectl apply -f k8s/kvstore.yaml
+	kubectl rollout status statefulset/kvstore --timeout=180s
+
+k8s-ps:
+	kubectl get pods -l app=kvstore -o wide
+	kubectl get pvc
+
+k8s-down:
+	kubectl delete -f k8s/kvstore.yaml --ignore-not-found
+
+k8s-reset: k8s-down
+	kubectl delete pvc data-kvstore-0 data-kvstore-1 data-kvstore-2 --ignore-not-found

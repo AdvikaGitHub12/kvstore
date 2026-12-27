@@ -1,0 +1,124 @@
+# kvstore on Kubernetes: a 3-node Raft cluster as a StatefulSet.
+#
+#   kubectl apply -f k8s/kvstore.yaml
+#
+# A StatefulSet gives each pod a stable name (kvstore-0, kvstore-1, kvstore-2),
+# a stable DNS name (kvstore-0.kvstore) and its own disk that follows it when
+# the pod is recreated. That is exactly what a Raft node needs.
+
+# Headless Service: no load balancing, just DNS names for each pod.
+apiVersion: v1
+kind: Service
+metadata:
+  name: kvstore
+  labels: { app: kvstore }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true   # pods must find each other before they are ready
+  selector: { app: kvstore }
+  ports:
+    - { name: http, port: 8080 }
+    - { name: raft, port: 9000 }
+---
+# Client Service: reachable from your computer at http://localhost:8090.
+# It sends each request to any pod; writes are forwarded to the leader.
+apiVersion: v1
+kind: Service
+metadata:
+  name: kvstore-client
+  labels: { app: kvstore }
+spec:
+  type: LoadBalancer
+  selector: { app: kvstore }
+  ports:
+    - { name: http, port: 8090, targetPort: 8080 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kvstore
+spec:
+  serviceName: kvstore
+  replicas: 3
+  selector:
+    matchLabels: { app: kvstore }
+  template:
+    metadata:
+      labels: { app: kvstore }
+    spec:
+      terminationGracePeriodSeconds: 10
+      # Spread the pods over different machines when there are several.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: { app: kvstore }
+      initContainers:
+        # The disk starts owned by root; let the kvstore user (10001) write to it.
+        - name: fix-permissions
+          image: kvstore:latest
+          imagePullPolicy: IfNotPresent
+          securityContext: { runAsUser: 0 }
+          command: ["sh", "-c", "chown -R 10001 /data"]
+          volumeMounts:
+            - { name: data, mountPath: /data }
+      containers:
+        - name: kvstore
+          image: kvstore:latest
+          imagePullPolicy: IfNotPresent   # use the image built locally by "make up"
+          env:
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: POD_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+          command: ["sh", "-c"]
+          args:
+            - |
+              # Wait until this pod's own DNS name exists (Raft advertises it).
+              until nslookup "$POD_NAME.kvstore.$POD_NAMESPACE.svc.cluster.local" >/dev/null 2>&1; do sleep 1; done
+              ARGS="-id $POD_NAME -addr :8080 -raft $POD_NAME.kvstore:9000
+                    -advertise http://$POD_NAME.kvstore:8080 -dir /data/node -scrub-every 30s"
+              # kvstore-0 starts the cluster the first time; the others join it.
+              if [ "$POD_NAME" = "kvstore-0" ]; then
+                exec kvstore $ARGS -bootstrap
+              else
+                exec kvstore $ARGS -join http://kvstore-0.kvstore:8080
+              fi
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: raft, containerPort: 9000 }
+          readinessProbe:             # send client traffic only once the server answers
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+          livenessProbe:              # restart the container if it stops answering
+            httpGet: { path: /health, port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 50m, memory: 32Mi }
+            limits: { memory: 256Mi }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+  # Each pod gets its own 1 GiB disk (kvstore-0 -> data-kvstore-0, ...).
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests: { storage: 1Gi }
+---
+# Never let voluntary disruptions (node drains, upgrades) take down more than
+# one pod at a time: Raft needs 2 of 3 nodes to keep working.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: kvstore
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels: { app: kvstore }
